@@ -84,12 +84,6 @@
 #include "storage/MmapChunkManager.h"
 #include "segcore/TextColumnCache.h"
 
-namespace folly {
-template <typename T>
-class SemiFuture;
-struct Unit;
-}  // namespace folly
-
 namespace milvus::segcore {
 
 namespace storagev2translator {
@@ -2021,19 +2015,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     void
     LoadColumnGroup(
-        const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-        const std::shared_ptr<milvus_storage::api::Properties>& properties,
-        int64_t index,
-        const std::vector<FieldId>& milvus_field_ids,
-        const SegmentLoadInfo& segment_load_info,
-        const SchemaPtr& schema_snapshot,
-        bool eager_load,
-        milvus::OpContext* op_ctx,
-        bool is_replace,
-        StagedStateCommitter& committer);
-
-    folly::SemiFuture<folly::Unit>
-    LoadColumnGroupAsync(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
         const std::shared_ptr<milvus_storage::api::Properties>& properties,
         int64_t index,
