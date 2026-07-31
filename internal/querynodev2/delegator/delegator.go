@@ -440,6 +440,7 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 		mlog.Int("effectiveSegmentNum", effectiveSegmentNum),
 	)
 
+	var stage1StorageResults []*internalpb.SearchResults
 	if optimizers.ShouldUseTwoStageSearch(req, effectiveSegmentNum) {
 		results, fallback, err := sd.twoStageSearch(ctx, req, sealed, growing, sealedRowCount)
 		if err != nil {
@@ -448,6 +449,7 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 		if !fallback {
 			return results, nil
 		}
+		stage1StorageResults = results
 		// fallback: continue with normal single-stage search below
 		mlog.Debug(ctx, "Two-stage search requested fallback, continuing with normal search")
 	}
@@ -458,7 +460,11 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 		mlog.Warn(ctx, "failed to optimize search params", mlog.Err(err))
 		return nil, err
 	}
-	return sd.executeSearchSubTasks(ctx, req, sealed, growing, sealedRowCount)
+	results, err := sd.executeSearchSubTasks(ctx, req, sealed, growing, sealedRowCount)
+	if err != nil {
+		return nil, err
+	}
+	return append(results, stage1StorageResults...), nil
 }
 
 // getVectorFieldDim returns the dimension of the vector field with the given field ID.
@@ -694,9 +700,23 @@ func (sd *shardDelegator) QueryStream(ctx context.Context, req *querypb.QueryReq
 
 	_, err = executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.QueryRequest, worker cluster.Worker) (*internalpb.RetrieveResults, error) {
 		ctx = retry.WithMaxAttemptsContext(ctx, 3)
-		err := worker.QueryStreamSegments(ctx, req, srv)
+		sent := atomic.NewBool(false)
+		trackingSrv := &trackingQueryStreamServer{
+			QueryStreamServer: srv,
+			sent:              sent,
+		}
+		err := worker.QueryStreamSegments(ctx, req, trackingSrv)
 		if errors.Is(err, merr.ErrNodeNotFound) || grpcclient.IsServerIDMismatchErr(err) {
 			sd.markSegmentOffline(req.GetSegmentIDs()...)
+		}
+		if err == nil && !sent.Load() {
+			// Old workers do not send a frame for zero-hit segments. Emit an
+			// explicit invalid contribution so a mixed-version rollout cannot
+			// mistake missing storage cost for a measured zero.
+			err = srv.Send(&internalpb.RetrieveResults{
+				Status: merr.Success(),
+				Ids:    &schemapb.IDs{},
+			})
 		}
 		return nil, err
 	}, "QueryStream", log)
@@ -1061,11 +1081,43 @@ func executeSubTasks[T any, R interface {
 				mlog.Float64("accessedDataRatio", accessedDataRatio),
 				mlog.Int64s("failureSegmentList", failureSegmentList),
 			)
+			if taskType == "Search" {
+				if len(results) == 0 {
+					// A zero required ratio intentionally allows an empty partial
+					// search response even when every worker failed. Preserve that
+					// behavior, but carry an explicit invalid contribution so an
+					// empty reduction cannot manufacture a measured zero from the
+					// Valid=true identity.
+					invalidResult, ok := any(&internalpb.SearchResults{
+						Status:          merr.Success(),
+						CostAggregation: &internalpb.CostAggregation{},
+					}).(R)
+					if !ok {
+						return nil, merr.WrapErrServiceInternalMsg("Search partial-result type is not *internalpb.SearchResults")
+					}
+					results = append(results, invalidResult)
+				}
+				for _, result := range results {
+					if searchResult, ok := any(result).(*internalpb.SearchResults); ok {
+						searchResult.StorageCostValid = false
+					}
+				}
+			}
 			return results, nil
 		}
 	}
 
 	return nil, merr.Combine(errors...)
+}
+
+type trackingQueryStreamServer struct {
+	streamrpc.QueryStreamServer
+	sent *atomic.Bool
+}
+
+func (s *trackingQueryStreamServer) Send(result *internalpb.RetrieveResults) error {
+	s.sent.Store(true)
+	return s.QueryStreamServer.Send(result)
 }
 
 // speedupGuranteeTS returns the guarantee timestamp for strong consistency search.

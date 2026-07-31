@@ -56,8 +56,9 @@ type CollectionManager interface {
 }
 
 type collectionManager struct {
-	mut         sync.RWMutex
-	collections map[int64]*Collection
+	mut                          sync.RWMutex
+	collections                  map[int64]*Collection
+	cleanupCoreCollectionMetrics func(dbName, collectionName string)
 }
 
 type collectionSchemaUpdatePlan struct {
@@ -75,7 +76,8 @@ type collectionSchemaUpdatePlan struct {
 
 func NewCollectionManager() *collectionManager {
 	return &collectionManager{
-		collections: make(map[int64]*Collection),
+		collections:                  make(map[int64]*Collection),
+		cleanupCoreCollectionMetrics: segcore.CleanupCoreCollectionMetrics,
 	}
 }
 
@@ -291,6 +293,17 @@ func (m *collectionManager) Unref(collectionID int64, count uint32) bool {
 			mlog.Info(context.TODO(), "release collection due to ref count to 0",
 				mlog.Int64("nodeID", paramtable.GetNodeID()), mlog.Int64("collectionID", collectionID))
 			delete(m.collections, collectionID)
+			for _, labels := range collection.metricLabelHistory() {
+				if m.hasCollectionWithMetricLabels(labels) {
+					continue
+				}
+				// This is the final collection reference and all query/stream
+				// paths hold their own refs until C++ execution (including metric
+				// reporting) completes. Clean synchronously before releasing the
+				// native collection; an async cleanup could delete a freshly
+				// re-created series for the same labels.
+				m.cleanupCoreCollectionMetrics(labels.dbName, labels.collectionName)
+			}
 			DeleteCollection(collection)
 			// Run metrics cleanup in background; DeletePartialMatch is CPU-heavy and should not block Unref.
 			nodeID := paramtable.GetNodeID()
@@ -302,6 +315,20 @@ func (m *collectionManager) Unref(collectionID int64, count uint32) bool {
 	}
 
 	return true
+}
+
+// hasCollectionWithMetricLabels reports whether another loaded collection has
+// ever owned the same Prometheus label set. Keeping historical ownership avoids
+// deleting a series that another live collection can still write through an
+// in-flight request from its previous schema epoch.
+// m.mut must be held by the caller.
+func (m *collectionManager) hasCollectionWithMetricLabels(labels collectionMetricLabels) bool {
+	for _, collection := range m.collections {
+		if collection.hasMetricLabels(labels) {
+			return true
+		}
+	}
+	return false
 }
 
 type collectionSchemaSnapshot struct {
@@ -332,14 +359,20 @@ type Collection struct {
 	// if resource group is not updated, the reference count of collection manager works failed.
 	metricType atomic.String // deprecated
 	schema     atomic.Pointer[collectionSchemaSnapshot]
-	isGpuIndex bool
-	loadFields typeutil.Set[int64]
+
+	metricLabelsMu sync.RWMutex
+	metricLabels   map[collectionMetricLabels]struct{}
+	isGpuIndex     bool
+	loadFields     typeutil.Set[int64]
 
 	refCount *atomic.Uint32
 }
 
 // GetDBName returns the database name of collection.
 func (c *Collection) GetDBName() string {
+	if schema := c.Schema(); schema != nil && schema.GetDbName() != "" {
+		return schema.GetDbName()
+	}
 	return c.dbName
 }
 
@@ -492,6 +525,38 @@ func (c *Collection) setSchema(schema *schemapb.CollectionSchema, logicalSchemaV
 		schemaBarrierTs:      schemaBarrierTs,
 		segcoreSchemaVersion: segcoreSchemaVersion,
 	})
+	if schema != nil {
+		labels := collectionMetricLabels{dbName: schema.GetDbName(), collectionName: schema.GetName()}
+		c.metricLabelsMu.Lock()
+		if c.metricLabels == nil {
+			c.metricLabels = make(map[collectionMetricLabels]struct{})
+		}
+		c.metricLabels[labels] = struct{}{}
+		c.metricLabelsMu.Unlock()
+	}
+}
+
+type collectionMetricLabels struct {
+	dbName         string
+	collectionName string
+}
+
+func (c *Collection) metricLabelHistory() []collectionMetricLabels {
+	c.metricLabelsMu.RLock()
+	defer c.metricLabelsMu.RUnlock()
+
+	labels := make([]collectionMetricLabels, 0, len(c.metricLabels))
+	for label := range c.metricLabels {
+		labels = append(labels, label)
+	}
+	return labels
+}
+
+func (c *Collection) hasMetricLabels(labels collectionMetricLabels) bool {
+	c.metricLabelsMu.RLock()
+	defer c.metricLabelsMu.RUnlock()
+	_, ok := c.metricLabels[labels]
+	return ok
 }
 
 func (c *Collection) SchemaSnapshot() (*schemapb.CollectionSchema, uint64, uint64) {

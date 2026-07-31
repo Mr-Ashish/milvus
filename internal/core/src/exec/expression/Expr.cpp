@@ -56,6 +56,18 @@ namespace milvus {
 namespace exec {
 
 SegmentExpr::~SegmentExpr() {
+    if (!offset_chunk_skip_decisions_.empty()) {
+        int64_t chunks_judged = 0;
+        int64_t chunks_pruned = 0;
+        for (const auto& entry : offset_chunk_skip_decisions_) {
+            const auto& decision = entry.second;
+            chunks_judged += decision.available ? 1 : 0;
+            chunks_pruned += decision.can_skip ? 1 : 0;
+        }
+        auto skip_index = segment_->GetSkipIndex();
+        RecordSkipIndexEffect(*skip_index, chunks_judged, chunks_pruned);
+    }
+
     // record accumulated json filter latencies as segment-level metrics.
     // latencies are accumulated in microseconds and converted to milliseconds for Observe.
     // this avoids per-batch metric overhead and provides more meaningful
