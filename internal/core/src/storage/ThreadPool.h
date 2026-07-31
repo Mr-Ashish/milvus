@@ -21,14 +21,16 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
-#include <condition_variable>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <ostream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -73,6 +75,22 @@ InitCpuNum(const int core);
 void
 SetThreadPoolMaxThreadsSize(const int size);
 
+inline int
+ClampThreadPoolMaxThreads(int size) {
+    size = std::max(1, size);
+    auto max_limit = THREAD_POOL_MAX_THREADS_SIZE.load();
+    if (max_limit > 0 && size > max_limit) {
+        size = max_limit;
+    }
+    return size;
+}
+
+inline int
+ComputeThreadPoolMaxThreads(float thread_core_coefficient) {
+    return ClampThreadPoolMaxThreads(
+        static_cast<int>(std::round(CPU_NUM * thread_core_coefficient)));
+}
+
 class ThreadPool {
  public:
     explicit ThreadPool(const float thread_core_coefficient, std::string name)
@@ -80,14 +98,8 @@ class ThreadPool {
         idle_threads_size_ = 0;
         current_threads_size_ = 0;
         min_threads_size_ = 1;
-        max_threads_size_.store(std::max(
-            1,
-            static_cast<int>(std::round(CPU_NUM * thread_core_coefficient))));
-
-        int max_limit = THREAD_POOL_MAX_THREADS_SIZE.load();
-        if (max_limit > 0 && max_threads_size_.load() > max_limit) {
-            max_threads_size_.store(max_limit);
-        }
+        max_threads_size_.store(
+            ComputeThreadPoolMaxThreads(thread_core_coefficient));
         LOG_INFO("Init thread pool:{}", name_)
             << " with min worker num:" << min_threads_size_
             << " and max worker num:" << max_threads_size_.load();
@@ -129,6 +141,7 @@ class ThreadPool {
             std::bind(std::forward<F>(f), std::forward<Args>(args)...);
         auto task_ptr =
             std::make_shared<std::packaged_task<decltype(f(args...))()>>(func);
+        auto future = task_ptr->get_future();
 
         auto enqueue_time = std::chrono::steady_clock::now();
         auto* queue_metric = metric_queue_duration_;
@@ -176,13 +189,26 @@ class ThreadPool {
         if (work_queue_.size() > static_cast<size_t>(idle_threads_size_) &&
             current_threads_size_ < max_threads_size_.load()) {
             // Dynamic increase thread number
-            std::thread t(&ThreadPool::Worker, this);
-            assert(threads_.find(t.get_id()) == threads_.end());
-            threads_[t.get_id()] = std::move(t);
-            current_threads_size_++;
+            try {
+#ifdef MILVUS_UNIT_TEST
+                if (worker_creation_hook_) {
+                    worker_creation_hook_();
+                }
+#endif
+                std::thread t(&ThreadPool::Worker, this);
+                assert(threads_.find(t.get_id()) == threads_.end());
+                threads_[t.get_id()] = std::move(t);
+                current_threads_size_++;
+            } catch (const std::system_error& e) {
+                LOG_WARN(
+                    "Failed to grow thread pool {}, queued task will use "
+                    "existing workers: {}",
+                    name_,
+                    e.what());
+            }
         }
 
-        return task_ptr->get_future();
+        return future;
     }
 
     void
@@ -195,11 +221,7 @@ class ThreadPool {
     Resize(int new_size) {
         //no need to hold mutex here as we don't require
         //max_threads_size to take effect instantly, just guaranteed atomic
-        new_size = std::max(1, new_size);
-        int max_limit = THREAD_POOL_MAX_THREADS_SIZE.load();
-        if (max_limit > 0 && new_size > max_limit) {
-            new_size = max_limit;
-        }
+        new_size = ClampThreadPoolMaxThreads(new_size);
         max_threads_size_.store(new_size);
         if (metric_capacity_) {
             metric_capacity_->Set(new_size);
@@ -238,6 +260,14 @@ class ThreadPool {
         }
     }
 
+#ifdef MILVUS_UNIT_TEST
+    void
+    SetWorkerCreationHookForTest(std::function<void()> hook) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        worker_creation_hook_ = std::move(hook);
+    }
+#endif
+
  public:
     int min_threads_size_;
     int idle_threads_size_;
@@ -261,6 +291,9 @@ class ThreadPool {
     prometheus::Counter* metric_completed_{nullptr};
     prometheus::Histogram* metric_queue_duration_{nullptr};
     prometheus::Histogram* metric_execute_duration_{nullptr};
+#ifdef MILVUS_UNIT_TEST
+    std::function<void()> worker_creation_hook_;
+#endif
 };
 
 }  // namespace milvus

@@ -2355,16 +2355,17 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         NormalizePublishedState(*staged);
 
         StagedStateCommitter committer(*this, runtime.get(), staged.get());
-        LoadColumnGroup(column_groups,
-                        properties,
-                        index,
-                        field_ids,
-                        segment_load_info,
-                        schema_snapshot,
-                        eager_load,
-                        nullptr,
-                        false,
-                        committer);
+        std::vector<std::pair<int, std::vector<FieldId>>> cg_field_ids = {
+            {static_cast<int>(index), field_ids}};
+        LoadColumnGroups(column_groups,
+                         properties,
+                         cg_field_ids,
+                         segment_load_info,
+                         schema_snapshot,
+                         eager_load,
+                         nullptr,
+                         false,
+                         committer);
 
         auto it = runtime->fields.find(field_ids.front());
         AssertInfo(it != runtime->fields.end(), "test field was not loaded");
