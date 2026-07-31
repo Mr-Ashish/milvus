@@ -1,0 +1,8 @@
+{
+  "trace_id": "pr1-runlocal-a1",
+  "pr_number": "1",
+  "verdict": "COMMENT",
+  "status": "success",
+  "ingested_at": "2026-07-31T18:24:26Z",
+  "run_path": ".luffy/runs/pr1-runlocal-a1"
+}
